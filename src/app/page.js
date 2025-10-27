@@ -1,12 +1,10 @@
 "use client";
 import { useEffect, useState } from "react";
-
 import { collection, getDocs } from "firebase/firestore";
 import { motion } from "framer-motion";
-import { Users, Target } from "lucide-react";
+import { Users, Target, Trash2, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 const Chart = dynamic(() => import("react-apexcharts"), { ssr: false });
-
 import Skeleton from "react-loading-skeleton";
 import "react-loading-skeleton/dist/skeleton.css";
 import { db } from "../../firebase/firebase";
@@ -14,21 +12,76 @@ import { db } from "../../firebase/firebase";
 export default function Dashboard() {
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState(null);
+  const [view, setView] = useState("monthly"); // daily | weekly | monthly
+
+  const fetchUsers = async () => {
+    setLoading(true);
+    try {
+      // Fetch users
+      const userSnap = await getDocs(collection(db, "users"));
+      const usersData = userSnap.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      }));
+
+      // Fetch groupBudgets
+      const groupBudgetsSnap = await getDocs(collection(db, "groupBudgets"));
+      const groupBudgetsData = groupBudgetsSnap.docs.map((doc) => ({
+        id: doc.id,
+        ...doc.data(),
+      }));
+
+      // Add groupBudget count to each user
+      const enriched = usersData.map((user) => {
+        const createdGroups = groupBudgetsData.filter(
+          (g) => g.createdBy === user.id
+        );
+        return {
+          ...user,
+          groupBudgetCount: createdGroups.length,
+        };
+      });
+
+      setUsers(enriched);
+    } catch (e) {
+      console.error("Error fetching users:", e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDelete = async (uid) => {
+    setDeletingId(uid);
+    try {
+      const res = await fetch("/api/deleteuser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uid }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to delete user");
+      await fetchUsers();
+    } catch (err) {
+      console.error("Error deleting user:", err);
+      alert("Failed to delete user. Check console for details.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   useEffect(() => {
-    const fetchUsers = async () => {
-      const snap = await getDocs(collection(db, "users"));
-      setUsers(snap.docs.map((doc) => ({ id: doc.id, ...doc.data() })));
-      setLoading(false);
-    };
     fetchUsers();
   }, []);
 
+  // Stats
   const totalGoals = users.reduce(
     (acc, user) => acc + (user.goalsComplete || 0),
     0
   );
-  const monthlyData = getMonthlyGrowth(users);
+
+  // Dynamic chart data
+  const chartData = getUserGrowth(users, view);
 
   return (
     <motion.div
@@ -55,25 +108,92 @@ export default function Dashboard() {
 
       {/* Chart */}
       <div className="bg-white p-5 rounded-xl shadow">
-        <h2 className="text-lg font-semibold mb-3">User Growth</h2>
+        <div className="flex justify-between items-center mb-4">
+          <h2 className="text-lg font-semibold">User Growth</h2>
+
+          <div className="flex gap-2">
+            {["daily", "weekly", "monthly"].map((v) => (
+              <button
+                key={v}
+                onClick={() => setView(v)}
+                className={`px-3 py-1 text-sm rounded-md font-medium transition-all ${
+                  view === v
+                    ? "bg-primary text-white"
+                    : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+                }`}
+              >
+                {v.charAt(0).toUpperCase() + v.slice(1)}
+              </button>
+            ))}
+          </div>
+        </div>
+
         {loading ? (
           <Skeleton height={300} />
         ) : (
           <Chart
-            type="line"
-            height={300}
+            type="bar"
+            height={350}
             options={{
-              xaxis: { categories: monthlyData.map((d) => d.month) },
-              stroke: { curve: "smooth", width: 3 },
-              colors: ["#1D3F69"],
-              grid: { borderColor: "#f3f4f6" },
+              chart: {
+                toolbar: { show: false },
+                background: "transparent",
+              },
+              plotOptions: {
+                bar: {
+                  borderRadius: 6,
+                  columnWidth: "10%",
+                },
+              },
+              dataLabels: { enabled: false },
+              colors: ["#2563eb"],
+              grid: {
+                borderColor: "#e5e7eb",
+                strokeDashArray: 4,
+              },
+              xaxis: {
+                categories: chartData.map((d) => d.label),
+                labels: {
+                  style: {
+                    colors: "#6b7280",
+                    fontSize: "13px",
+                    fontWeight: 500,
+                  },
+                },
+              },
+              yaxis: {
+                labels: {
+                  style: {
+                    colors: "#6b7280",
+                    fontSize: "13px",
+                  },
+                },
+                min: 0,
+                forceNiceScale: true,
+              },
+              tooltip: {
+                theme: "light",
+                y: {
+                  formatter: (val) => `${val} user${val !== 1 ? "s" : ""}`,
+                },
+              },
             }}
-            series={[{ name: "Users", data: monthlyData.map((d) => d.count) }]}
+            series={[
+              {
+                name: "Users Created",
+                data: chartData.map((d) => d.count),
+              },
+            ]}
           />
         )}
       </div>
 
-      <RecentUsers users={users.slice(0, 5)} loading={loading} />
+      <RecentUsers
+        users={users.slice(0, 5)}
+        loading={loading}
+        onDelete={handleDelete}
+        deletingId={deletingId}
+      />
     </motion.div>
   );
 }
@@ -95,48 +215,89 @@ function StatCard({ icon, title, value, loading }) {
   );
 }
 
-function RecentUsers({ users, loading }) {
+function RecentUsers({ users, loading, onDelete, deletingId }) {
   return (
     <div className="bg-white p-5 rounded-xl shadow">
       <h3 className="font-semibold mb-4">Recent Users</h3>
       {loading ? (
         <Skeleton count={5} height={40} />
       ) : (
-        <table className="w-full text-sm">
-          <thead className="text-left border-b">
-            <tr>
-              <th>Email</th>
-              <th>Name</th>
-              <th>Goals</th>
-              <th>Group Budgets</th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.id} className="border-b hover:bg-gray-50 transition">
-                <td className="py-2">{u.email}</td>
-                <td>{u.fullName}</td>
-                <td>{u.goalsComplete}</td>
-                <td>{u.groupBudget?.length || 0}</td>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm border border-gray-200 rounded-lg overflow-hidden">
+            <thead className="text-left bg-gray-50">
+              <tr className="border-b border-gray-200">
+                <th className="py-2 px-3">Email</th>
+                <th className="py-2 px-3">Name</th>
+                <th className="py-2 px-3">Goals</th>
+                <th className="py-2 px-3">Group Budgets</th>
+                <th className="py-2 px-3 text-center">Actions</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {users.map((u) => (
+                <tr
+                  key={u.id}
+                  className="border-b border-gray-200 hover:bg-gray-50 transition"
+                >
+                  <td className="py-2 px-3">{u.email}</td>
+                  <td className="py-2 px-3">{u.fullName || "—"}</td>
+                  <td className="py-2 px-3">{u.goalsComplete || 0}</td>
+                  <td className="py-2 px-3">{u.groupBudgetCount || 0}</td>
+                  <td className="py-2 px-3 flex justify-center items-center">
+                    <button
+                      onClick={() => onDelete(u.id)}
+                      disabled={deletingId === u.id}
+                      className="text-red-600 cursor-pointer hover:text-red-700 transition flex items-center justify-end gap-1"
+                    >
+                      {deletingId === u.id ? (
+                        <Loader2 className="animate-spin h-4 w-4" />
+                      ) : (
+                        <Trash2 className="h-4 w-4" />
+                      )}
+                      <span className="text-sm">
+                        {deletingId === u.id ? "Deleting..." : "Delete"}
+                      </span>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );
 }
 
-function getMonthlyGrowth(users) {
+//
+// ✅ Function to group users by Daily / Weekly / Monthly creation
+//
+function getUserGrowth(users, view) {
   const counts = {};
+
   users.forEach((u) => {
     if (!u.createdAt?.toDate) return;
     const d = u.createdAt.toDate();
-    const key = d.toLocaleString("default", {
-      month: "short",
-      year: "numeric",
-    });
+
+    let key = "";
+    if (view === "daily") {
+      key = d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+    } else if (view === "weekly") {
+      const weekStart = new Date(d);
+      weekStart.setDate(d.getDate() - d.getDay()); // start of week
+      const label = weekStart.toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+      });
+      key = `Week of ${label}`;
+    } else {
+      key = d.toLocaleString("default", { month: "short", year: "numeric" });
+    }
+
     counts[key] = (counts[key] || 0) + 1;
   });
-  return Object.entries(counts).map(([month, count]) => ({ month, count }));
+
+  return Object.entries(counts)
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => new Date(a.label) - new Date(b.label));
 }
